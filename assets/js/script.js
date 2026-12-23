@@ -180,18 +180,18 @@
   };
 
   /* ================= link do cartão =================
-     O nome, o tipo de mensagem e o texto escolhido vão codificados
-     no próprio link (depois do #). Quem abre vê o cartão pronto e
-     pode criar o dele. A foto não entra no link, senão ele ficaria
-     gigante e pesado: no lugar dela aparece a inicial do nome. */
+     Base curta: https://is.gd/mensagem_de_natal (redireciona para
+     esta página). O nome, o tipo de mensagem e o texto escolhido
+     vão codificados depois do #c=, e o navegador mantém esse código
+     no redirecionamento. Quem abre vê o cartão pronto e pode criar
+     o dele. A foto não entra no link, senão ele ficaria gigante e
+     pesado: no lugar dela aparece a inicial do nome. */
+  var CARD_BASE = "https://is.gd/mensagem_de_natal";
   function cardLink(){
     var data = { n:state.name, w:state.who, a:state.audience, t:state.templateIndex };
     var code = btoa(unescape(encodeURIComponent(JSON.stringify(data))))
       .replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/,"");
-    var base = (location.origin && location.origin !== "null")
-      ? location.origin + location.pathname
-      : location.pathname;
-    return base + "#c=" + code;
+    return CARD_BASE + "#c=" + code;
   }
   function readCardLink(){
     var m = location.hash.match(/#c=([A-Za-z0-9\-_]+)/);
