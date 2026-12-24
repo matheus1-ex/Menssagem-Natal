@@ -1,9 +1,19 @@
+  // abriu pelo link do cartão? já entra direto na carta, sem piscar a tela principal
+  // (vale mesmo se o nome vier vazio no link: o cliente vê o card, nunca o formulário)
+  try{
+    if(new URLSearchParams(location.search).has("card") || /#c=/.test(location.hash)){
+      document.body.classList.add("viewer");
+    }
+  }catch(e){}
 (function(){
   "use strict";
   var reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
   /* ================= estado ================= */
-  var state = { name:"", who:"pessoa", audience:"cliente", photoURL:null,
+  var state = { name:"", who:"pessoa", audience:"cliente", photoURL:null, photoPublicUrl:"",
+                photoUploadFailed:false, photoObjectUrl:null, photoReadyPromise:null,
+                photoSeq:0, photoUploadPromise:null, photoUploadController:null,
+                photoUploadWanted:false,
                 messageText:"", templateIndex:0, lastTemplate:-1 };
 
   /* ================= luzinhas do topo (poucas, só brilho) ================= */
@@ -70,46 +80,357 @@
     }
   })(0);
 
-  /* ================= foto (reduzida na hora, pra não pesar) ================= */
+  /* ================= foto: só importar do aparelho =================
+     A pessoa escolhe a foto e pronto, sem campo de link. Ao gerar
+     o cartão, a foto (já reduzida pra no máximo 512px, JPEG leve)
+     é enviada nos bastidores para POST /api/foto do próprio site,
+     que devolve {url} pública; esse endereço entra no link do
+     WhatsApp como &foto= pra quem recebe ver a foto no círculo.
+     Se o envio falhar, o cartão sai normalmente com a inicial. */
   var photoInput = document.getElementById("photoInput");
   var photoPick = document.getElementById("photoPick");
   var photoPreview = document.getElementById("photoPreview");
   var photoActions = document.getElementById("photoActions");
+  var photoHint = document.getElementById("photoHint");
+  var PHOTO_HINT_DEFAULT = photoHint.textContent;
 
-  function openPicker(){ photoInput.click(); }
-  photoPick.addEventListener("click", openPicker);
-  document.getElementById("photoChange").addEventListener("click", openPicker);
-  function clearPhoto(){
-    state.photoURL = null;
+  function delay(ms){ return new Promise(function(r){ setTimeout(r, ms); }); }
+
+  // só aceita endereço público de imagem: http(s):// ou caminho do
+  // próprio site (/api/foto/...) resolvido para endereço completo
+  function validPhotoLink(value){
+    if(!value) return false;
+    try{
+      var u = new URL(value);
+      return u.protocol === "http:" || u.protocol === "https:";
+    }catch(e){ return false; }
+  }
+  function normalizePhotoLink(value){
+    var v = (value || "").trim();
+    if(!v) return "";
+    if(v.charAt(0) === "/" && v.charAt(1) !== "/"){
+      var origin = /^https?:$/.test(location.protocol) ? location.origin : CARD_BASE;
+      return origin + v;
+    }
+    return validPhotoLink(v) ? v : "";
+  }
+  function setPhotoHintError(msg){
+    photoHint.textContent = msg || PHOTO_HINT_DEFAULT;
+    photoHint.classList.toggle("error", !!msg);
+  }
+  function showPreview(src){
+    photoPreview.src = src;
+    photoPick.classList.add("has-photo");
+    photoActions.classList.add("show");
+  }
+  function hidePreview(){
     photoPreview.removeAttribute("src");
     photoPick.classList.remove("has-photo");
     photoActions.classList.remove("show");
-    photoInput.value = "";
   }
+  function revokeObjectUrl(){
+    if(state.photoObjectUrl){
+      try{ URL.revokeObjectURL(state.photoObjectUrl); }catch(e){}
+      state.photoObjectUrl = null;
+    }
+  }
+  // cancela o envio em andamento: trocar/remover a foto invalida
+  // qualquer envio antigo, que nunca pode colar a foto velha no
+  // cartão novo (o resultado tardio é ignorado pelo photoSeq)
+  function cancelPhotoUpload(){
+    if(state.photoUploadController){
+      try{ state.photoUploadController.abort(); }catch(e){}
+      state.photoUploadController = null;
+    }
+    state.photoUploadPromise = null;
+    state.photoUploadWanted = false;
+  }
+  function clearPhoto(){
+    state.photoSeq++;
+    cancelPhotoUpload();
+    revokeObjectUrl();
+    state.photoURL = null;
+    state.photoPublicUrl = "";
+    state.photoUploadFailed = false;
+    state.photoReadyPromise = null;
+    hidePreview();
+    setPhotoHintError(null);
+    try{ photoInput.value = ""; }catch(e){}
+  }
+  function openPicker(){
+    // limpa antes de abrir: assim escolher a MESMA foto de novo
+    // também dispara o evento de troca, no celular e no PC
+    try{ photoInput.value = ""; }catch(e){}
+    photoInput.click();
+  }
+  photoPick.addEventListener("click", openPicker);
+  document.getElementById("photoChange").addEventListener("click", openPicker);
   document.getElementById("photoRemove").addEventListener("click", clearPhoto);
-  photoInput.addEventListener("change", function(){
-    var file = photoInput.files && photoInput.files[0];
-    if(!file) return;
-    var reader = new FileReader();
-    reader.onload = function(){
+
+  // cor de fundo para logo larga/transparente: amostra os cantos da
+  // imagem (logo branca continua branca); se os cantos forem
+  // transparentes, escolhe fundo claro ou escuro pelo brilho da arte
+  function backgroundFor(source, w, h){
+    try{
+      var t = document.createElement("canvas"); t.width = 16; t.height = 16;
+      var g = t.getContext("2d", { willReadFrequently:true });
+      g.drawImage(source, 0, 0, 16, 16);
+      var d = g.getImageData(0, 0, 16, 16).data;
+      function px(x, y){ var i = (y*16 + x)*4; return [d[i], d[i+1], d[i+2], d[i+3]]; }
+      var corners = [px(0,0), px(15,0), px(0,15), px(15,15)];
+      var opaque = corners.filter(function(c){ return c[3] > 128; });
+      if(opaque.length >= 3){
+        var r=0, gg=0, b=0;
+        opaque.forEach(function(c){ r+=c[0]; gg+=c[1]; b+=c[2]; });
+        return "rgb(" + Math.round(r/opaque.length) + "," +
+                        Math.round(gg/opaque.length) + "," +
+                        Math.round(b/opaque.length) + ")";
+      }
+      var lum = 0, count = 0;
+      for(var i=0;i<d.length;i+=4){
+        if(d[i+3] > 128){ lum += (d[i]*.3 + d[i+1]*.59 + d[i+2]*.11); count++; }
+      }
+      return (count && lum/count < 115) ? "#ffffff" : "#0b2a22";
+    }catch(e){ return "#0b2a22"; }
+  }
+
+  // reduz para um quadrado leve (512px): foto de pessoa preenche o
+  // círculo; logo larga/alta entra inteira, sem cortar as bordas
+  function processedDataUrl(source, w, h){
+    var SIZE = 512;
+    var c = document.createElement("canvas");
+    c.width = SIZE; c.height = SIZE;
+    var g = c.getContext("2d");
+    g.fillStyle = backgroundFor(source, w, h);
+    g.fillRect(0, 0, SIZE, SIZE);
+    var aspect = w / h, dw, dh, dx, dy;
+    if(aspect >= 0.72 && aspect <= 1.4){
+      var scale = Math.max(SIZE/w, SIZE/h);
+      dw = w*scale; dh = h*scale;
+      dx = (SIZE - dw)/2;
+      dy = dh > SIZE ? (SIZE - dh)*0.28 : (SIZE - dh)/2; // retrato: favorece o rosto
+    } else {
+      var pad = 22;
+      var fit = Math.min((SIZE - pad*2)/w, (SIZE - pad*2)/h);
+      dw = w*fit; dh = h*fit;
+      dx = (SIZE - dw)/2; dy = (SIZE - dh)/2;
+    }
+    g.imageSmoothingEnabled = true;
+    g.imageSmoothingQuality = "high";
+    g.drawImage(source, dx, dy, dw, dh);
+    var url = c.toDataURL("image/jpeg", 0.85);
+    if(url.length > 420000) url = c.toDataURL("image/jpeg", 0.68);
+    return url;
+  }
+
+  function decodeViaBitmap(file){
+    if(!window.createImageBitmap) return Promise.reject(new Error("sem bitmap"));
+    var attempt;
+    try{ attempt = createImageBitmap(file, { imageOrientation:"from-image" }); }
+    catch(e){ attempt = createImageBitmap(file); }
+    return Promise.resolve(attempt).then(function(bmp){
+      return { source:bmp, w:bmp.width, h:bmp.height };
+    });
+  }
+  function decodeViaImage(src){
+    return new Promise(function(resolve, reject){
       var img = new Image();
       img.onload = function(){
-        var max = 512, scale = Math.min(1, max/Math.max(img.width, img.height));
-        var c = document.createElement("canvas");
-        c.width = Math.round(img.width*scale); c.height = Math.round(img.height*scale);
-        var g = c.getContext("2d");
-        g.fillStyle = "#0b2a22"; g.fillRect(0,0,c.width,c.height);
-        g.drawImage(img,0,0,c.width,c.height);
-        state.photoURL = c.toDataURL("image/jpeg", 0.86);
-        photoPreview.src = state.photoURL;
-        photoPick.classList.add("has-photo");
-        photoActions.classList.add("show");
-        showToast("Foto adicionada ao cartão");
+        if(img.naturalWidth > 0) resolve({ source:img, w:img.naturalWidth, h:img.naturalHeight });
+        else reject(new Error("imagem vazia"));
       };
-      img.src = reader.result;
-    };
-    reader.readAsDataURL(file);
+      img.onerror = function(){ reject(new Error("não abriu")); };
+      img.src = src;
+    });
+  }
+  function decodeViaReader(file){
+    return new Promise(function(resolve, reject){
+      var reader = new FileReader();
+      reader.onload = function(){ decodeViaImage(reader.result).then(resolve, reject); };
+      reader.onerror = function(){ reject(new Error("leitura falhou")); };
+      reader.readAsDataURL(file);
+    });
+  }
+
+  function processPhoto(file){
+    var name = (file.name || "").toLowerCase();
+    var looksImage = !file.type || file.type.indexOf("image/") === 0 ||
+      /\.(jpe?g|png|webp|gif|heic|heif|bmp|avif)$/.test(name);
+    if(!looksImage){
+      setPhotoHintError("Esse arquivo não é uma foto. Escolha uma imagem JPG ou PNG.");
+      return Promise.resolve();
+    }
+    state.photoSeq++;
+    var seq = state.photoSeq;
+    cancelPhotoUpload();
+    revokeObjectUrl();
+    state.photoPublicUrl = "";
+    state.photoUploadFailed = false;
+    setPhotoHintError(null);
+
+    // prévia imediata no círculo, antes de qualquer processamento
+    var objectUrl = null;
+    try{ objectUrl = URL.createObjectURL(file); }catch(e){}
+    if(objectUrl){
+      state.photoObjectUrl = objectUrl;
+      state.photoURL = objectUrl;
+      showPreview(objectUrl);
+    }
+
+    var decode = decodeViaBitmap(file)
+      .catch(function(){ return objectUrl ? decodeViaImage(objectUrl) : Promise.reject(new Error("sem url")); })
+      .catch(function(){ return decodeViaReader(file); });
+
+    var done = decode.then(function(decoded){
+      var url = processedDataUrl(decoded.source, decoded.w, decoded.h);
+      if(decoded.source && decoded.source.close) decoded.source.close();
+      if(seq !== state.photoSeq) return; // trocou/removeu no meio: ignora
+      if(url && url.indexOf("data:image/") === 0){
+        state.photoURL = url;
+        showPreview(url);
+        revokeObjectUrl();
+        // o cartão já pode estar aberto com a prévia temporária:
+        // troca pela foto processada pra ela não sumir do círculo
+        if(state.name) showCardFace();
+        // se o cartão foi gerado enquanto processava, o envio em
+        // segundo plano começa (ou recomeça) agora que há foto pronta
+        if(state.photoUploadWanted && !state.photoPublicUrl){
+          if(state.photoUploadPromise){
+            state.photoUploadPromise.then(function(){
+              if(seq === state.photoSeq && state.photoUploadWanted &&
+                 !state.photoPublicUrl) startPhotoUpload();
+            });
+          } else {
+            startPhotoUpload();
+          }
+        }
+      }
+    }).catch(function(){
+      if(seq !== state.photoSeq) return; // trocou/removeu no meio: ignora
+      // o navegador não conseguiu processar: se ele ao menos exibe a
+      // foto, ela fica no cartão de quem gerou; senão, avisa no campo
+      if(objectUrl){
+        return decodeViaImage(objectUrl).then(function(){
+          if(seq !== state.photoSeq) return;
+          state.photoURL = objectUrl;
+          showPreview(objectUrl);
+        }).catch(function(){
+          if(seq !== state.photoSeq) return;
+          clearPhoto();
+          if(state.name) showCardFace();
+          setPhotoHintError("Não consegui abrir essa foto. Tente outra imagem JPG ou PNG.");
+        });
+      }
+      clearPhoto();
+      if(state.name) showCardFace();
+      setPhotoHintError("Não consegui abrir essa foto. Tente outra imagem JPG ou PNG.");
+    });
+    // o botão Gerar não espera isto (o cartão abre na hora com a
+    // prévia); quem espera, com teto, é o envio em segundo plano e
+    // o clique no WhatsApp
+    state.photoReadyPromise = Promise.race([done, delay(8000)]);
+    return state.photoReadyPromise;
+  }
+
+  photoInput.addEventListener("change", function(){
+    var file = photoInput.files && photoInput.files[0];
+    try{ photoInput.value = ""; }catch(e){} // mesma foto de novo também funciona
+    if(file) processPhoto(file);
   });
+
+  // Envia a foto importada pro endpoint do site em segundo plano e
+  // guarda a URL pública devolvida. O servidor pode demorar (tenta
+  // um hospedeiro, depois outro reserva), então nada aqui trava a
+  // tela: o cartão abre na hora com a foto importada e quem espera
+  // o envio é o clique no WhatsApp (teto de ~12s). Qualquer falha
+  // só marca photoUploadFailed, sem notificação: o link sai sem
+  // foto e quem recebe vê a inicial do nome.
+  // Trocar/remover a foto cancela o envio e o resultado tardio é
+  // ignorado (photoSeq). Gerar de novo com a mesma foto reaproveita
+  // o envio em andamento; se ele já falhou, tenta de novo.
+  function startPhotoUpload(){
+    if(state.photoPublicUrl) return Promise.resolve();
+    if(state.photoUploadPromise) return state.photoUploadPromise;
+    if(!state.photoURL) return Promise.resolve();
+    state.photoUploadWanted = true;
+    var seq = state.photoSeq;
+    var ready = state.photoReadyPromise || Promise.resolve();
+    var promise = ready.then(function(){
+      if(seq !== state.photoSeq) return null; // foto trocada: ignora
+      var image = state.photoURL;
+      if(!image || image.indexOf("data:image/") !== 0 ||
+         !window.fetch || location.protocol === "file:"){
+        state.photoUploadFailed = true;
+        return null;
+      }
+      var controller = ("AbortController" in window) ? new AbortController() : null;
+      if(controller) state.photoUploadController = controller;
+      // teto generoso só pra não pendurar pra sempre: quem limita
+      // a espera da pessoa é o clique no WhatsApp (~12s)
+      var timeout = controller
+        ? setTimeout(function(){ controller.abort(); }, 20000) : null;
+      return fetch("/api/foto", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ image: image }),
+        signal: controller ? controller.signal : undefined
+      }).then(function(res){
+        if(!res.ok) throw new Error("upload " + res.status);
+        return res.text();
+      }).then(function(text){
+        var data = null;
+        try{ data = JSON.parse(text); }catch(e){}
+        var url = normalizePhotoLink(data && typeof data.url === "string" ? data.url : "");
+        if(!url) throw new Error("sem url");
+        if(seq !== state.photoSeq) return; // foto trocada: ignora
+        state.photoPublicUrl = url;
+        state.photoUploadFailed = false;
+        // link do WhatsApp já montado passa a levar a foto junto
+        if(state.messageText){
+          document.getElementById("whatsBtn").href = buildWhatsHref();
+        }
+      }).catch(function(){
+        if(seq !== state.photoSeq) return; // foto trocada: ignora
+        state.photoPublicUrl = "";
+        state.photoUploadFailed = true;
+      }).then(function(){
+        if(timeout) clearTimeout(timeout);
+        if(state.photoUploadController === controller){
+          state.photoUploadController = null;
+        }
+      });
+    }).then(function(){
+      if(state.photoUploadPromise === promise) state.photoUploadPromise = null;
+    });
+    state.photoUploadPromise = promise;
+    return promise;
+  }
+
+  // espera o envio terminar até o teto (clique no WhatsApp). Se o
+  // envio falhar rápido, tenta mais uma vez dentro do mesmo teto.
+  // Nunca rejeita: no pior caso resolve sem foto, em silêncio.
+  function waitForPhotoUpload(maxMs){
+    var seq = state.photoSeq;
+    var deadline = Date.now() + maxMs;
+    var attempts = 0;
+    function attempt(){
+      if(state.photoPublicUrl || seq !== state.photoSeq) return Promise.resolve();
+      var remaining = deadline - Date.now();
+      if(remaining <= 0) return Promise.resolve();
+      attempts++;
+      return Promise.race([startPhotoUpload(), delay(remaining)])
+        .then(function(){
+          if(state.photoPublicUrl || seq !== state.photoSeq) return;
+          // falhou rápido e ainda há tempo: mais uma tentativa
+          if(attempts < 2 && !state.photoUploadPromise &&
+             state.photoURL && state.photoURL.indexOf("data:image/") === 0 &&
+             window.fetch && location.protocol !== "file:"){
+            return attempt();
+          }
+        });
+    }
+    return attempt();
+  }
 
   /* ================= seletores ================= */
   function segmented(id, key){
@@ -180,35 +501,93 @@
   };
 
   /* ================= link do cartão =================
-     Base curta: https://is.gd/mensagem_de_natal (redireciona para
-     esta página). O nome, o tipo de mensagem e o texto escolhido
-     vão codificados depois do #c=, e o navegador mantém esse código
-     no redirecionamento. Quem abre vê o cartão pronto e pode criar
-     o dele. A foto não entra no link, senão ele ficaria gigante e
-     pesado: no lugar dela aparece a inicial do nome. */
-  var CARD_BASE = "https://is.gd/mensagem_de_natal";
+     Base pública: https://menssagem-natal.vercel.app (a página
+     publicada na Vercel). O link é curto e legível:
+       ?card=Nome
+     Só entram parâmetros extras quando fogem do padrão, para
+     preservar exatamente o cartão gerado:
+       &de=empresa        (padrão: pessoa)
+       &para=familia      (padrão: cliente; ou amigos)
+       &m=2               (variante da mensagem; padrão: 0)
+       &foto=<URL>        (endereço público da foto importada,
+                           enviado automaticamente ao gerar)
+     Quem abre vê o cartão pronto e pode criar o dele. A foto não
+     entra crua no link, senão ele ficaria gigante e pesado: ela é
+     enviada pro /api/foto do site e só o endereço público dela
+     viaja no &foto=. Sem foto (ou se o envio falhar), o link fica
+     curto e aparece a inicial do nome.
+     Links antigos com #c=<código> continuam funcionando. */
+  var CARD_BASE = "https://menssagem-natal.vercel.app";
+
+  // nome de quem envia, limpo: espaços normalizados e nunca
+  // reticências no lugar do nome (nome só de pontinhos = vazio)
+  function cleanName(value){
+    var name = (value || "").trim().replace(/\s+/g, " ");
+    if(!name || /^[.…\s]+$/.test(name)) return "";
+    return name.replace(/^(?:\.{3}|…)\s*/, "").replace(/\s*(?:\.{3}|…)$/, "").trim();
+  }
+  // sem nome no link, o cliente ainda vê o card completo, com uma
+  // frase genérica inteira — nunca "..." no começo nem na assinatura
+  var GENERIC_LINES = {
+    cliente: ["Desejamos a você e à sua família um Natal cheio de luz, saúde e momentos inesquecíveis.",
+              "Obrigado pela confiança neste ano. Que o próximo ano traga ainda mais motivos para celebrarmos juntos!"],
+    familia: ["Desejamos a toda a família um Natal repleto de amor, abraços apertados e muita alegria.",
+              "Que a gente continue juntinho, com saúde e muita alegria, neste Natal e em todos os que virão!"],
+    amigos:  ["Desejamos a você um Natal daqueles: mesa farta, risada solta e gente boa por perto.",
+              "Que o ano novo traga saúde, sucesso e muitas histórias boas pra gente contar!"]
+  };
+
   function cardLink(){
-    var data = { n:state.name, w:state.who, a:state.audience, t:state.templateIndex };
-    var code = btoa(unescape(encodeURIComponent(JSON.stringify(data))))
-      .replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/,"");
-    return CARD_BASE + "#c=" + code;
+    // o nome vai no link (?card=Nome) com acentos codificados, e
+    // volta exatamente igual pra quem recebe abrir o card
+    var link = CARD_BASE + "/?card=" +
+      encodeURIComponent(cleanName(state.name)).replace(/%20/g, "+");
+    if(state.who === "empresa") link += "&de=empresa";
+    if(state.audience !== "cliente") link += "&para=" + state.audience;
+    if(state.templateIndex) link += "&m=" + state.templateIndex;
+    var foto = normalizePhotoLink(state.photoPublicUrl);
+    if(foto) link += "&foto=" + encodeURIComponent(foto);
+    return link;
   }
   function readCardLink(){
+    // formato novo: ?card=Nome
+    try{
+      var params = new URLSearchParams(location.search);
+      if(params.has("card")){
+        var audience = params.get("para");
+        if(!TEMPLATES[audience]) audience = "cliente";
+        var variant = parseInt(params.get("m"), 10);
+        var foto = (params.get("foto") || "").trim();
+        return {
+          // nome vazio ou só reticências vira "" e o card mostra
+          // a frase genérica completa, sem "..." em lugar nenhum
+          name: cleanName(params.get("card")).slice(0,48),
+          who: params.get("de") === "empresa" ? "empresa" : "pessoa",
+          audience: audience,
+          templateIndex: TEMPLATES[audience][variant] ? variant : 0,
+          photoPublicUrl: normalizePhotoLink(foto)
+        };
+      }
+    }catch(e){ /* cai para o formato antigo abaixo */ }
+    // formato antigo: #c=<código>
     var m = location.hash.match(/#c=([A-Za-z0-9\-_]+)/);
     if(!m) return null;
     try{
       var b64 = m[1].replace(/-/g,"+").replace(/_/g,"/");
       while(b64.length % 4) b64 += "=";
       var data = JSON.parse(decodeURIComponent(escape(atob(b64))));
-      if(!data || typeof data.n !== "string" || !data.n.trim()) return null;
-      if(!TEMPLATES[data.a]) return null;
+      if(!data || !TEMPLATES[data.a]) throw new Error("código inválido");
       return {
-        name: data.n.trim().slice(0,48),
+        name: cleanName(typeof data.n === "string" ? data.n : "").slice(0,48),
         who: data.w === "empresa" ? "empresa" : "pessoa",
         audience: data.a,
         templateIndex: (typeof data.t === "number" && TEMPLATES[data.a][data.t]) ? data.t : 0
       };
-    }catch(e){ return null; }
+    }catch(e){
+      // link de cartão mesmo assim: o cliente vê o card genérico
+      // completo, nunca a tela principal nem um card com "..."
+      return { name:"", who:"pessoa", audience:"cliente", templateIndex:0, photoPublicUrl:"" };
+    }
   }
 
   function renderMessage(fixedIndex){
@@ -222,7 +601,13 @@
     }
     state.templateIndex = idx;
     state.lastTemplate = idx;
-    var lines = list[idx](state.name, state.who === "empresa");
+    // o nome digitado (ou vindo do link) abre a mensagem — ex.:
+    // "Estilo Nevou deseja a você..." — e assina o card embaixo.
+    // Sem nome, entra a frase genérica completa, sem reticências.
+    state.name = cleanName(state.name);
+    var lines = state.name
+      ? list[idx](state.name, state.who === "empresa")
+      : GENERIC_LINES[state.audience].slice();
 
     var box = document.getElementById("message");
     box.innerHTML = "";
@@ -236,14 +621,19 @@
     var withText = state.audience === "cliente" ? "Com gratidão," :
                    state.audience === "familia" ? "Com todo o amor," : "Um grande abraço,";
     document.getElementById("signatureWith").textContent = withText;
-    document.getElementById("signatureWho").textContent = state.name;
-    state.messageText = "Feliz Natal!\n\n" + lines.join(" ") + "\n\n" + withText + "\n" + state.name;
+    var signature = state.name || "Boas festas!";
+    document.getElementById("signatureWho").textContent = signature;
+    state.messageText = "Feliz Natal!\n\n" + lines.join(" ") + "\n\n" + withText + "\n" + signature;
 
+    document.getElementById("whatsBtn").href = buildWhatsHref();
+  }
+  // montado na hora do clique (e também ao desenhar o cartão):
+  // nunca fica href="#" nem link velho, e a mensagem vai sem emoji
+  function buildWhatsHref(){
     var shareText = state.messageText +
-      "\n\n🎄 Veja seu cartão de Natal aqui:\n" + cardLink() +
+      "\n\nveja o cartão que eu preparei para você\n" + cardLink() +
       "\n\nQuer mandar um também? No mesmo link você cria o seu cartão, é rapidinho!";
-    document.getElementById("whatsBtn").href =
-      "https://wa.me/?text=" + encodeURIComponent(shareText);
+    return "https://wa.me/?text=" + encodeURIComponent(shareText);
   }
 
   /* ================= música suave (caixinha de música) =================
@@ -335,7 +725,7 @@
       var filter = ctx.createBiquadFilter();
       filter.type = "lowpass"; filter.frequency.value = 4200;
       master = ctx.createGain();
-      master.gain.value = 0.02; // bem baixo de propósito: só um fundo suave, nunca alto
+      master.gain.value = 0.04; // baixo de propósito: só um fundo suave, nunca alto
       master.connect(filter); filter.connect(comp); comp.connect(ctx.destination);
     }
     return {
@@ -358,6 +748,56 @@
   })();
 
   /* ================= navegação entre telas ================= */
+  var whatsBtn = document.getElementById("whatsBtn");
+  var whatsBtnHTML = whatsBtn.innerHTML;
+  var whatsPreparing = false;
+  var whatsClickSeq = 0;
+  function resetWhatsBtn(){
+    whatsPreparing = false;
+    whatsBtn.removeAttribute("aria-disabled");
+    whatsBtn.style.pointerEvents = "";
+    whatsBtn.style.opacity = "";
+    whatsBtn.innerHTML = whatsBtnHTML;
+  }
+  whatsBtn.addEventListener("click", function(e){
+    if(whatsPreparing){ e.preventDefault(); return; }
+    // sem foto importada, foto já enviada ou foto do link recebido:
+    // monta o link na hora e deixa o clique abrir o WhatsApp
+    var needsWait = state.photoURL && !state.photoPublicUrl &&
+      window.fetch && location.protocol !== "file:" &&
+      !(state.photoUploadFailed &&
+        state.photoURL.indexOf("data:image/") !== 0);
+    if(!needsWait){
+      whatsBtn.href = buildWhatsHref();
+      return;
+    }
+    // a foto ainda está sendo enviada em segundo plano: espera ela
+    // terminar (teto de ~12s) antes de montar o link com &foto=.
+    // Se mesmo assim falhar, envia sem foto, sem notificação.
+    e.preventDefault();
+    var seq = state.photoSeq;
+    var token = ++whatsClickSeq;
+    whatsPreparing = true;
+    whatsBtn.setAttribute("aria-disabled", "true");
+    whatsBtn.style.pointerEvents = "none";
+    whatsBtn.style.opacity = ".85";
+    whatsBtn.innerHTML =
+      '<span class="spinner" aria-hidden="true"></span>Preparando envio...';
+    waitForPhotoUpload(12000).then(function(){
+      // voltou pra editar enquanto esperava: o botão já foi
+      // restaurado e o WhatsApp não abre por cima da outra tela
+      if(token !== whatsClickSeq) return;
+      resetWhatsBtn();
+      if(seq !== state.photoSeq ||
+         !screenCard.classList.contains("active")) return;
+      var href = buildWhatsHref();
+      whatsBtn.href = href;
+      var win = null;
+      try{ win = window.open(href, "_blank"); }catch(err){}
+      if(win){ try{ win.opener = null; }catch(err){} }
+      else window.location.href = href; // bloqueou a aba nova: vai nesta
+    });
+  });
   var screenForm = document.getElementById("screenForm");
   var screenCard = document.getElementById("screenCard");
   var nameInput = document.getElementById("nameInput");
@@ -366,14 +806,27 @@
   function showCardFace(){
     var cardPhoto = document.getElementById("cardPhoto");
     var monogram = document.getElementById("cardMonogram");
-    if(state.photoURL){
-      cardPhoto.src = state.photoURL;
+    monogram.textContent = (cleanName(state.name).charAt(0) || "N").toUpperCase();
+    // quem gerou vê sempre a foto importada do aparelho (prévia
+    // local), mesmo se o envio automático falhar — o envio só
+    // serve pra quem recebe pelo link do WhatsApp ver a foto.
+    // Quem abre o link não tem foto local, então usa a pública.
+    // A inicial só aparece sem foto importada e sem foto do link.
+    var src = state.photoURL
+            || normalizePhotoLink(state.photoPublicUrl) || null;
+    if(src){
+      // se a imagem falhar, volta pra inicial sem quebrar o cartão
+      cardPhoto.onerror = function(){
+        cardPhoto.style.display = "none";
+        monogram.style.display = "flex";
+      };
+      cardPhoto.src = src;
       cardPhoto.style.display = "block";
       monogram.style.display = "none";
     } else {
+      cardPhoto.onerror = null;
       cardPhoto.style.display = "none";
       monogram.style.display = "flex";
-      monogram.textContent = state.name.charAt(0).toUpperCase();
     }
   }
   function goToCard(){
@@ -385,17 +838,22 @@
     }, reduced ? 30 : 240);
   }
   function goToForm(){
+    whatsClickSeq++; // cancela uma espera do WhatsApp em andamento
+    if(whatsPreparing) resetWhatsBtn();
     Music.stop(); // sem música na primeira tela
     musicHint.classList.remove("show");
     document.body.classList.remove("viewer");
-    if(location.hash) history.replaceState(null, "", location.pathname + location.search);
+    if(location.hash || location.search) history.replaceState(null, "", location.pathname);
     screenCard.classList.remove("active");
     screenForm.classList.add("active");
     window.scrollTo({top:0, behavior: reduced ? "auto" : "smooth"});
   }
 
-  document.getElementById("generateBtn").addEventListener("click", function(){
-    var name = nameInput.value.trim().replace(/\s+/g," ");
+  var generateBtn = document.getElementById("generateBtn");
+  generateBtn.addEventListener("click", function(){
+    // sem nome (ou só reticências) não gera: mostra o erro no
+    // campo e foca nele, pra nunca sair card com "..." no nome
+    var name = cleanName(nameInput.value);
     if(!name){
       nameInput.classList.remove("error");
       void nameInput.offsetWidth;
@@ -406,12 +864,23 @@
     }
     document.getElementById("nameError").classList.remove("show");
     nameInput.classList.remove("error");
+    nameInput.value = name;
     state.name = name;
     state.lastTemplate = -1;
-    showCardFace();
-    renderMessage();
-    goToCard();
-    Music.start(); // a música só começa aqui, na segunda tela, em loop e bem baixinha
+
+    // o cartão abre na hora, com a foto importada (pessoa ou logo)
+    // no círculo, e o envio da foto continua em segundo plano:
+    // o botão Gerar nunca trava esperando o servidor. Quem espera
+    // o envio terminar é o clique no WhatsApp (teto de ~12s).
+    // Sem notificação sobre a foto: se o envio falhar, segue
+    // silencioso e quem recebe vê a inicial do nome.
+    if(state.photoURL) startPhotoUpload();
+    try{
+      showCardFace();
+      renderMessage();
+      goToCard();
+    }catch(e){}
+    try{ Music.start(); }catch(e){} // só na segunda tela, em loop e baixinha
   });
   nameInput.addEventListener("keydown", function(e){
     if(e.key === "Enter") document.getElementById("generateBtn").click();
@@ -424,26 +893,29 @@
   document.getElementById("backBtn").addEventListener("click", goToForm);
   document.getElementById("newMsgBtn").addEventListener("click", function(){
     renderMessage();
-    showToast("Nova mensagem gerada");
   });
-  // quem recebeu o cartão cria o dele do zero
+  // quem recebeu o cartão cria o dele do zero: o botão abaixo do
+  // cartão leva à tela principal (formulário) limpa
   document.getElementById("createOwnBtn").addEventListener("click", function(){
     nameInput.value = "";
+    nameInput.classList.remove("error");
+    document.getElementById("nameError").classList.remove("show");
     clearPhoto();
     state.name = "";
-    goToForm();
-    nameInput.focus();
+    state.who = "pessoa";
+    state.audience = "cliente";
+    state.messageText = "";
+    state.lastTemplate = -1;
+    [["whoSeg","pessoa"],["forSeg","cliente"]].forEach(function(pair){
+      var btns = document.getElementById(pair[0]).querySelectorAll("button");
+      for(var i=0;i<btns.length;i++){
+        btns[i].setAttribute("aria-pressed",
+          btns[i].getAttribute("data-value") === pair[1] ? "true" : "false");
+      }
+    });
+    goToForm(); // sem focar o campo: no celular isso abriria o teclado por cima da tela
   });
 
-  /* ================= avisos ================= */
-  var toastTimer = null;
-  function showToast(msg){
-    var toast = document.getElementById("toast");
-    toast.textContent = msg;
-    toast.classList.add("show");
-    clearTimeout(toastTimer);
-    toastTimer = setTimeout(function(){ toast.classList.remove("show"); }, 2600);
-  }
 
   /* ================= abriu pelo link: mostra o cartão recebido ================= */
   var received = readCardLink();
@@ -451,7 +923,10 @@
     state.name = received.name;
     state.who = received.who;
     state.audience = received.audience;
-    state.photoURL = null; // foto não viaja no link: aparece a inicial do nome
+    state.photoURL = null;
+    // foto no &foto=: quem recebe vê a foto importada no círculo;
+    // sem ela (ou se falhar), aparece a inicial do nome
+    state.photoPublicUrl = received.photoPublicUrl || "";
     document.body.classList.add("viewer");
     showCardFace();
     renderMessage(received.templateIndex);

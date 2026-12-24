@@ -28,7 +28,7 @@
     background:radial-gradient(120% 90% at 50% 40%, transparent 55%, rgba(0,0,0,.45) 100%)}
 
   /* ---------- luzinhas do topo (só brilho suave, sem balanço) ---------- */
-  .lights{position:fixed;top:0;left:0;right:0;height:64px;z-index:3;pointer-events:none;overflow:hidden}
+  .lights{position:fixed;top:0;left:0;right:0;height:64px;z-index:1;pointer-events:none;overflow:hidden}
   .lights svg{width:100%;height:100%;display:block}
   .glow{animation:twinkle 4s ease-in-out infinite alternate}
   @keyframes twinkle{from{opacity:.55}to{opacity:1}}
@@ -42,7 +42,11 @@
   .screen.leaving{display:block;animation:screenOut .25s ease both}
   @keyframes screenOut{to{opacity:0;transform:translateY(-8px)}}
 
-  /* quem recebeu o link vê o cartão e o botão de criar o dele */
+  /* quem recebeu o link vê só o cartão pronto (com a foto/logo de
+     quem enviou) e, abaixo dele, o botão de criar o próprio cartão;
+     o formulário/tela principal só aparece ao tocar nesse botão */
+  body.viewer #screenForm{display:none !important}
+  body.viewer #screenCard{display:block}
   body.viewer .only-creator{display:none !important}
   body:not(.viewer) .only-viewer{display:none !important}
 
@@ -92,6 +96,10 @@
   }
   .mini-btn:hover{border-color:var(--gold);color:var(--cream)}
   .photo-hint{font-size:.84rem;color:rgba(233,223,198,.65);text-align:center;margin:0}
+  .photo-hint.error{color:#ffb4a8}
+  /* input de arquivo invisível mas presente na página (display:none
+     faz alguns celulares recusarem abrir o seletor de fotos) */
+  .photo-input{position:absolute;width:1px;height:1px;opacity:0;overflow:hidden;pointer-events:none}
 
   label.field-label,span.field-label{display:block;font-size:.9rem;font-weight:600;letter-spacing:.02em;margin:0 0 9px;color:var(--cream)}
   .name-input{
@@ -123,10 +131,18 @@
     background:linear-gradient(180deg,#f6dc9a 0%,var(--gold) 45%,var(--gold-2) 100%);
     box-shadow:0 16px 36px rgba(201,155,69,.35), inset 0 1px 0 #fff8e1;
     display:flex;align-items:center;justify-content:center;gap:10px;transition:.22s;
+    white-space:nowrap;
   }
+  .generate svg{width:20px;height:20px;flex:none}
   .generate:hover{transform:translateY(-2px);box-shadow:0 22px 44px rgba(201,155,69,.45), inset 0 1px 0 #fff8e1}
   .generate:active{transform:translateY(0) scale(.99)}
-  .generate svg{width:22px;height:22px}
+  .generate:disabled{opacity:.78;pointer-events:none}
+  .generate .spinner{
+    width:20px;height:20px;border-radius:50%;flex:none;
+    border:3px solid rgba(58,36,3,.25);border-top-color:#3a2403;
+    animation:spin .7s linear infinite;
+  }
+  @keyframes spin{to{transform:rotate(360deg)}}
 
   /* ---------- cartão ---------- */
   .card{
@@ -188,6 +204,11 @@
     padding:12px 10px;transition:.2s;text-decoration:none;text-align:center;
   }
   .action-btn svg{width:20px;height:20px;flex:none}
+  .action-btn .spinner{
+    width:20px;height:20px;border-radius:50%;flex:none;
+    border:3px solid rgba(255,255,255,.35);border-top-color:#fff;
+    animation:spin .7s linear infinite;
+  }
   .action-btn.primary{border:none;color:#3a2403;background:linear-gradient(180deg,#f6dc9a,var(--gold) 50%,var(--gold-2));box-shadow:0 14px 32px rgba(201,155,69,.32)}
   .action-btn.primary:hover{transform:translateY(-2px)}
   .action-btn.ghost{background:rgba(13,42,34,.66);border:1px solid var(--line);color:var(--cream)}
@@ -199,20 +220,13 @@
   .music-hint{display:none;text-align:center;color:rgba(233,223,198,.7);font-size:.88rem;margin:16px 0 0}
   .music-hint.show{display:block}
 
-  .toast{
-    position:fixed;left:50%;bottom:calc(22px + var(--bottom));transform:translate(-50%,80px);
-    background:#0e3529;border:1px solid var(--gold);color:#fff3cf;
-    padding:13px 22px;border-radius:999px;font-size:.95rem;font-weight:500;z-index:20;
-    box-shadow:0 18px 44px rgba(0,0,0,.5);opacity:0;pointer-events:none;transition:.4s cubic-bezier(.22,1,.36,1);
-    max-width:calc(100vw - 32px);text-align:center;
-  }
-  .toast.show{opacity:1;transform:translate(-50%,0)}
 
   @media (max-width:430px){
     main{padding:68px 14px 42px}
     .panel{padding:24px 18px 22px}
     .card{padding:10px 18px 28px}
     .action-btn{font-size:.93rem}
+    .generate{font-size:1.05rem;min-height:58px}
   }
   @media (prefers-reduced-motion:reduce){
     *,*::before,*::after{animation-duration:.01ms !important;animation-iteration-count:1 !important;transition-duration:.01ms !important}
