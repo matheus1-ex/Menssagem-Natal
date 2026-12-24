@@ -623,7 +623,7 @@
     document.getElementById("signatureWith").textContent = withText;
     var signature = state.name || "Boas festas!";
     document.getElementById("signatureWho").textContent = signature;
-    state.messageText = "Feliz Natal!\n\n" + lines.join(" ") + "\n\n" + withText + "\n" + signature;
+    state.messageText = "Feliz Natal! 🎄✨\n\n" + lines.join(" ") + "\n\n" + withText + "\n" + signature + " ❤️";
 
     document.getElementById("whatsBtn").href = buildWhatsHref();
     // mensagem nova = imagem nova: pré-gera o PNG em segundo plano
@@ -631,12 +631,13 @@
     scheduleCardImage();
   }
   // montado na hora do clique (e também ao desenhar o cartão):
-  // nunca fica href="#" nem link velho. Sem emojis nesta mensagem:
-  // no WhatsApp do Julio eles apareceram como losangos inválidos,
-  // então o texto vai limpo, só letras, acentos e o link.
+  // nunca fica href="#" nem link velho. Emojis clássicos na
+  // mensagem do WhatsApp (🎄✨ no título, ❤️ na assinatura e 🎁
+  // antes do link): no celular aparecem certinhos; só no PC o
+  // WhatsApp Web pode mostrar losango, e mesmo assim ficam.
   function buildWhatsHref(){
     var shareText = state.messageText +
-      "\n\nveja o cartão que eu preparei para você\n" + cardLink() +
+      "\n\nveja o cartão que eu preparei para você 🎁\n" + cardLink() +
       "\n\nQuer mandar um também? No mesmo link você cria o seu cartão, é rapidinho!";
     return "https://wa.me/?text=" + encodeURIComponent(shareText);
   }
