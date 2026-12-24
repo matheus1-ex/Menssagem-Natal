@@ -215,6 +215,12 @@
   .action-btn.ghost:hover{border-color:var(--gold);transform:translateY(-2px)}
   .action-btn.whats{background:linear-gradient(180deg,#2fae5f,#1e8a49);border:none;color:#fff;box-shadow:0 14px 32px rgba(30,138,73,.3)}
   .action-btn.whats:hover{transform:translateY(-2px)}
+  .action-btn.download{background:rgba(13,42,34,.66);border:1px solid var(--line);color:#f6dc9a}
+  .action-btn.download:hover{border-color:var(--gold);transform:translateY(-2px)}
+  .action-btn:disabled{opacity:.78;pointer-events:none}
+  /* link de download enquanto a imagem ainda está sendo gerada:
+     sem href, visual de botão desabilitado, sem receber toque */
+  .action-btn[aria-disabled="true"]{opacity:.78;pointer-events:none}
   .actions .full{grid-column:1/-1}
 
   .music-hint{display:none;text-align:center;color:rgba(233,223,198,.7);font-size:.88rem;margin:16px 0 0}

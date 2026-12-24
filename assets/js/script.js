@@ -5,7 +5,6 @@
       document.body.classList.add("viewer");
     }
   }catch(e){}
-
 (function(){
   "use strict";
   var reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -627,18 +626,17 @@
     state.messageText = "Feliz Natal!\n\n" + lines.join(" ") + "\n\n" + withText + "\n" + signature;
 
     document.getElementById("whatsBtn").href = buildWhatsHref();
+    // mensagem nova = imagem nova: pré-gera o PNG em segundo plano
+    // pra o clique em "Baixar" baixar na hora, já no primeiro toque
+    scheduleCardImage();
   }
   // montado na hora do clique (e também ao desenhar o cartão):
-  // nunca fica href="#" nem link velho. Os emojis são só os
-  // clássicos (🎄 ✨ ❤️ 🎁), que todo celular conhece — nada de
-  // emoji novo/raro que vira losango. Eles entram só nesta
-  // mensagem do WhatsApp, não no cartão da tela, e o
-  // encodeURIComponent leva os emojis em UTF-8 no link do wa.me,
-  // que o WhatsApp decodifica de volta certinho.
+  // nunca fica href="#" nem link velho. Sem emojis nesta mensagem:
+  // no WhatsApp do Julio eles apareceram como losangos inválidos,
+  // então o texto vai limpo, só letras, acentos e o link.
   function buildWhatsHref(){
-    var shareText = state.messageText
-        .replace("Feliz Natal!", "Feliz Natal! 🎄✨") + " ❤️" +
-      "\n\nveja o cartão que eu preparei para você 🎁\n" + cardLink() +
+    var shareText = state.messageText +
+      "\n\nveja o cartão que eu preparei para você\n" + cardLink() +
       "\n\nQuer mandar um também? No mesmo link você cria o seu cartão, é rapidinho!";
     return "https://wa.me/?text=" + encodeURIComponent(shareText);
   }
@@ -835,16 +833,20 @@
       cardPhoto.style.display = "none";
       monogram.style.display = "flex";
     }
+    // foto nova (importada, processada ou do link) = imagem nova
+    scheduleCardImage();
   }
   function goToCard(){
     screenForm.classList.add("leaving");
     setTimeout(function(){
       screenForm.classList.remove("active","leaving");
       screenCard.classList.add("active");
+      scheduleCardImage(); // card abriu: fontes e foto já vão pré-carregando
       window.scrollTo({top:0, behavior: reduced ? "auto" : "smooth"});
     }, reduced ? 30 : 240);
   }
   function goToForm(){
+    invalidatePreparedImage(); // imagem pré-gerada é do cartão anterior
     whatsClickSeq++; // cancela uma espera do WhatsApp em andamento
     if(whatsPreparing) resetWhatsBtn();
     Music.stop(); // sem música na primeira tela
@@ -923,6 +925,495 @@
     goToForm(); // sem focar o campo: no celular isso abriria o teclado por cima da tela
   });
 
+
+  /* ================= baixar imagem do cartão (PNG) =================
+     Desenha um cartaz simples e elegante em canvas (1080x1350):
+     fundo verde escuro liso, neve discreta, moldura dourada fina,
+     arvorezinha minimalista, foto/logo em destaque no círculo
+     dourado (ou a inicial), "Feliz Natal!", a mesma mensagem do
+     card, assinatura e o endereço do site no rodapé. Serve pra
+     quem gerou e pra quem recebeu pelo link compartilhar onde
+     quiser. Se a foto não carregar (rede/CORS), baixa mesmo
+     assim com a inicial, sem travar e sem aviso de erro. */
+  var downloadBtn = document.getElementById("downloadBtn");
+  var downloadBtnHTML = downloadBtn.innerHTML;
+
+  function loadImage(src, useCors){
+    return new Promise(function(resolve){
+      if(!src){ resolve(null); return; }
+      var img = new Image();
+      var done = false;
+      var timer = setTimeout(function(){ finish(null); }, 6000);
+      function finish(v){
+        if(done) return; done = true; clearTimeout(timer); resolve(v);
+      }
+      if(useCors) img.crossOrigin = "anonymous";
+      img.onload = function(){ finish(img.naturalWidth ? img : null); };
+      img.onerror = function(){ finish(null); };
+      img.src = src;
+    });
+  }
+  function roundedRectPath(g, x, y, w, h, r){
+    g.beginPath();
+    g.moveTo(x+r, y);
+    g.arcTo(x+w, y, x+w, y+h, r);
+    g.arcTo(x+w, y+h, x, y+h, r);
+    g.arcTo(x, y+h, x, y, r);
+    g.arcTo(x, y, x+w, y, r);
+    g.closePath();
+  }
+  function drawStar(g, cx, cy, r, fill){
+    g.beginPath();
+    for(var i=0;i<10;i++){
+      var rad = i % 2 ? r*0.45 : r;
+      var ang = -Math.PI/2 + i*Math.PI/5;
+      var px = cx + Math.cos(ang)*rad, py = cy + Math.sin(ang)*rad;
+      if(i === 0) g.moveTo(px, py); else g.lineTo(px, py);
+    }
+    g.closePath(); g.fillStyle = fill; g.fill();
+  }
+  function wrapLines(g, text, maxWidth){
+    var words = text.split(/\s+/), lines = [], line = "";
+    words.forEach(function(word){
+      var test = line ? line + " " + word : word;
+      if(g.measureText(test).width > maxWidth && line){
+        lines.push(line); line = word;
+      } else line = test;
+    });
+    if(line) lines.push(line);
+    return lines;
+  }
+  function fileSlug(name){
+    var slug = (name || "").toLowerCase()
+      .normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+      .replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+    return slug ? "cartao-natal-" + slug + ".png" : "cartao-natal.png";
+  }
+
+  // retrato do cartão no momento de gerar a imagem: nome, foto,
+  // mensagem e assinatura congelados juntos, pra imagem pré-gerada
+  // nunca misturar foto nova com mensagem velha (ou o contrário).
+  // As linhas da mensagem são unidas COM espaço: sem isso o texto
+  // colava na quebra ("abençoado,com saúde"). O espaço depois de
+  // pontuação também é garantido aqui, por segurança.
+  function cardSnapshot(){
+    var messageEl = document.getElementById("message");
+    var lineEls = messageEl.querySelectorAll(".line");
+    var parts = [];
+    for(var i=0;i<lineEls.length;i++) parts.push(lineEls[i].textContent);
+    var message = (parts.length ? parts.join(" ") : messageEl.textContent)
+      .replace(/\s+/g, " ")
+      .replace(/([,.;:!?])(?=[A-Za-zÀ-ÖØ-öø-ÿ])/g, "$1 ")
+      .trim();
+    return {
+      name: cleanName(state.name),
+      photoSrc: state.photoURL ||
+        normalizePhotoLink(state.photoPublicUrl) || null,
+      message: message,
+      withText: document.getElementById("signatureWith").textContent,
+      whoText: document.getElementById("signatureWho").textContent
+    };
+  }
+  // chave do retrato: mudou nome, foto ou mensagem, a imagem
+  // pré-gerada é descartada e outra é gerada em segundo plano
+  function snapshotKey(snap){
+    var photoKey = "";
+    if(snap.photoSrc){
+      photoKey = /^(data:|blob:)/.test(snap.photoSrc)
+        ? "local:" + state.photoSeq + ":" + snap.photoSrc.length
+        : snap.photoSrc;
+    }
+    return JSON.stringify([snap.name, photoKey, snap.message,
+                           snap.withText, snap.whoText]);
+  }
+
+  // arvorezinha minimalista em traço dourado: três camadas com a
+  // borda ondulada, meia dúzia de bolinhas e a estrela no topo.
+  // Nada de presentes nem guirlanda — respiro é o enfeite.
+  function drawMinimalTree(g, cx, topY, w){
+    var h = w*1.08;
+    var gold = "#e8c476";
+    // estrela
+    g.save();
+    g.shadowColor = "rgba(232,196,118,.55)"; g.shadowBlur = 18;
+    drawStar(g, cx, topY + h*0.055, w*0.085, "#f2d894");
+    g.restore();
+    // camadas (da menor, no topo, para a maior, na base)
+    var tiers = [
+      { y:0.10, half:0.20, drop:0.30 },
+      { y:0.32, half:0.32, drop:0.34 },
+      { y:0.56, half:0.45, drop:0.38 }
+    ];
+    tiers.forEach(function(t){
+      var apexY = topY + h*t.y;
+      var baseY = topY + h*(t.y + t.drop);
+      var half = w*t.half;
+      g.beginPath();
+      g.moveTo(cx, apexY);
+      g.quadraticCurveTo(cx + half*0.55, apexY + (baseY-apexY)*0.55,
+                         cx + half, baseY);
+      // borda de baixo ondulada, como galhos
+      var scallops = 4, sw = (half*2)/scallops;
+      for(var i=0;i<scallops;i++){
+        var x0 = cx + half - i*sw;
+        g.quadraticCurveTo(x0 - sw/2, baseY + h*0.045, x0 - sw, baseY);
+      }
+      g.quadraticCurveTo(cx - half*0.55, apexY + (baseY-apexY)*0.55,
+                         cx, apexY);
+      g.closePath();
+      g.fillStyle = "rgba(232,196,118,.07)";
+      g.fill();
+      g.strokeStyle = "rgba(232,196,118,.85)";
+      g.lineWidth = 4;
+      g.lineJoin = "round";
+      g.stroke();
+    });
+    // tronco curto
+    g.strokeStyle = "rgba(232,196,118,.85)";
+    g.lineWidth = 5; g.lineCap = "round";
+    g.beginPath();
+    g.moveTo(cx, topY + h*0.95);
+    g.lineTo(cx, topY + h*1.02);
+    g.stroke();
+    // poucas bolinhas, só dourado e creme
+    var dots = [
+      [0,0.30,6,"#f2d894"],[-0.16,0.50,5,"#fdf6e3"],[0.17,0.52,5,"#e8c476"],
+      [-0.26,0.76,6,"#e8c476"],[0.05,0.72,5,"#fdf6e3"],[0.28,0.78,6,"#f2d894"]
+    ];
+    dots.forEach(function(d){
+      g.beginPath();
+      g.arc(cx + w*d[0], topY + h*d[1], d[2], 0, Math.PI*2);
+      g.fillStyle = d[3]; g.fill();
+    });
+    return h;
+  }
+
+  function drawCardImage(photoImg, snap){
+    snap = snap || cardSnapshot();
+    var W = 1080, H = 1350, cx = W/2;
+    var canvas = document.createElement("canvas");
+    canvas.width = W; canvas.height = H;
+    var g = canvas.getContext("2d");
+
+    // fundo verde natalino escuro e liso, com um respiro de luz
+    // bem suave atrás da foto — sem brilho vermelho, sem excesso
+    var bg = g.createLinearGradient(0, 0, 0, H);
+    bg.addColorStop(0, "#0c3026");
+    bg.addColorStop(.55, "#08231b");
+    bg.addColorStop(1, "#051711");
+    g.fillStyle = bg; g.fillRect(0, 0, W, H);
+    var halo = g.createRadialGradient(cx, 440, 40, cx, 440, 560);
+    halo.addColorStop(0, "rgba(232,196,118,.13)");
+    halo.addColorStop(1, "rgba(232,196,118,0)");
+    g.fillStyle = halo; g.fillRect(0, 0, W, H);
+
+    // neve bem discreta (posições fixas: sai sempre igual)
+    var seed = 42;
+    function rand(){ seed = (seed*16807) % 2147483647; return seed/2147483647; }
+    for(var i=0;i<55;i++){
+      g.beginPath();
+      g.arc(rand()*W, rand()*H, 0.9 + rand()*1.7, 0, Math.PI*2);
+      g.fillStyle = "rgba(255,252,240," + (0.10 + rand()*0.22) + ")";
+      g.fill();
+    }
+
+    // moldura dourada fina, dupla e discreta
+    roundedRectPath(g, 38, 38, W-76, H-76, 30);
+    g.strokeStyle = "rgba(232,196,118,.55)"; g.lineWidth = 2; g.stroke();
+    roundedRectPath(g, 52, 52, W-104, H-104, 24);
+    g.strokeStyle = "rgba(232,196,118,.20)"; g.lineWidth = 1.5; g.stroke();
+
+    // arvorezinha dourada minimalista, pequena, acima da foto
+    drawMinimalTree(g, cx, 88, 168);
+
+    // foto da pessoa ou logo da empresa em destaque, no círculo
+    // dourado. Logo larga/alta entra inteira, sem cortar; foto
+    // comum preenche o círculo favorecendo o rosto. Sem foto,
+    // a inicial elegante do nome.
+    var cy = 448, r = 142;
+    g.beginPath(); g.arc(cx, cy, r+16, 0, Math.PI*2);
+    g.strokeStyle = "rgba(232,196,118,.30)"; g.lineWidth = 1.5; g.stroke();
+    g.save();
+    g.beginPath(); g.arc(cx, cy, r, 0, Math.PI*2); g.clip();
+    if(photoImg){
+      var iw = photoImg.naturalWidth, ih = photoImg.naturalHeight;
+      var aspect = iw/ih, dw, dh, dx, dy;
+      g.fillStyle = backgroundFor(photoImg, iw, ih);
+      g.fillRect(cx-r, cy-r, r*2, r*2);
+      if(aspect > 1.35 || aspect < 0.72){
+        // logo larga ou alta: inteira dentro do círculo, no maior
+        // tamanho que cabe sem os cantos saírem dele
+        var fit = (r*2*0.97)/Math.sqrt(iw*iw + ih*ih);
+        dw = iw*fit; dh = ih*fit;
+        dx = cx - dw/2; dy = cy - dh/2;
+      } else {
+        var scale = Math.max((r*2)/iw, (r*2)/ih);
+        dw = iw*scale; dh = ih*scale;
+        dx = cx - dw/2;
+        dy = dh > r*2 ? cy - r - (dh - r*2)*0.22 : cy - dh/2;
+      }
+      g.imageSmoothingEnabled = true;
+      g.imageSmoothingQuality = "high";
+      g.drawImage(photoImg, dx, dy, dw, dh);
+    } else {
+      var mono = g.createRadialGradient(cx, cy-r*0.45, 10, cx, cy, r*1.35);
+      mono.addColorStop(0, "#17503c"); mono.addColorStop(1, "#0a2a21");
+      g.fillStyle = mono; g.fillRect(cx-r, cy-r, r*2, r*2);
+      g.fillStyle = "#e8c476";
+      g.font = "600 148px 'Cormorant Garamond', serif";
+      g.textAlign = "center"; g.textBaseline = "middle";
+      g.fillText((snap.name.charAt(0) || "N").toUpperCase(), cx, cy+8);
+    }
+    g.restore();
+    g.beginPath(); g.arc(cx, cy, r, 0, Math.PI*2);
+    g.strokeStyle = "#e8c476"; g.lineWidth = 5; g.stroke();
+
+    // "Feliz Natal!" grande, na mesma fonte elegante do cartão
+    g.textAlign = "center"; g.textBaseline = "alphabetic";
+    var titleGrad = g.createLinearGradient(0, 632, 0, 742);
+    titleGrad.addColorStop(0, "#fff6da");
+    titleGrad.addColorStop(.55, "#e8c476");
+    titleGrad.addColorStop(1, "#c99b45");
+    g.font = "130px 'Great Vibes', cursive";
+    g.fillStyle = titleGrad;
+    g.fillText("Feliz Natal!", cx, 728);
+
+    // divisor curto com uma estrelinha só
+    var divGrad = g.createLinearGradient(cx-150, 0, cx+150, 0);
+    divGrad.addColorStop(0, "rgba(201,155,69,0)");
+    divGrad.addColorStop(.5, "rgba(201,155,69,.9)");
+    divGrad.addColorStop(1, "rgba(201,155,69,0)");
+    g.fillStyle = divGrad;
+    g.fillRect(cx-150, 762, 122, 2);
+    g.fillRect(cx+28, 762, 122, 2);
+    drawStar(g, cx, 763, 13, "#e8c476");
+
+    // a mesma mensagem gerada no card, completa e legível:
+    // encolhe a fonte só o necessário pra caber com respiro
+    var messageText = snap.message;
+    var fontSize = 47, lines = [], lineHeight = 64;
+    while(fontSize >= 36){
+      g.font = "500 " + fontSize + "px 'Cormorant Garamond', serif";
+      lineHeight = Math.round(fontSize*1.36);
+      lines = wrapLines(g, messageText, W-260);
+      if(lines.length*lineHeight <= 318) break;
+      fontSize -= 2;
+    }
+    g.fillStyle = "#fdf6e3";
+    var y = 836;
+    lines.forEach(function(line){ g.fillText(line, cx, y); y += lineHeight; });
+
+    // assinatura igual à do card
+    var withText = snap.withText;
+    var whoText = snap.whoText;
+    g.font = "500 26px system-ui, sans-serif";
+    try{ g.letterSpacing = "6px"; }catch(e){}
+    g.fillStyle = "rgba(233,223,198,.70)";
+    g.fillText(withText.toUpperCase(), cx+3, 1148);
+    try{ g.letterSpacing = "0px"; }catch(e){}
+    var whoSize = 78;
+    g.font = whoSize + "px 'Great Vibes', cursive";
+    while(g.measureText(whoText).width > W-240 && whoSize > 40){
+      whoSize -= 4;
+      g.font = whoSize + "px 'Great Vibes', cursive";
+    }
+    g.fillStyle = "#fff3cf";
+    g.shadowColor = "rgba(232,196,118,.35)"; g.shadowBlur = 20;
+    g.fillText(whoText, cx, 1226);
+    g.shadowBlur = 0;
+
+    // rodapé discreto com o endereço do site
+    g.font = "400 25px system-ui, sans-serif";
+    try{ g.letterSpacing = "3px"; }catch(e){}
+    g.fillStyle = "rgba(233,223,198,.55)";
+    g.fillText("menssagem-natal.vercel.app", cx+2, 1282);
+    try{ g.letterSpacing = "0px"; }catch(e){}
+
+    return canvas;
+  }
+
+  /* A imagem é pré-gerada em segundo plano assim que o cartão
+     abre (e de novo se nome, foto ou mensagem mudarem): fontes e
+     foto pré-carregam e o PNG fica pronto antes do toque.
+     O controle de baixar é um <a> de verdade, com o atributo
+     download="cartao-natal-<nome>.png": quando a pré-geração
+     termina, o href do link recebe o endereço (object URL) do
+     PNG pronto, e o toque da pessoa é o download nativo do
+     navegador — sem clique programático em âncora temporária e
+     sem nenhum JavaScript assíncrono no caminho do clique, que
+     é onde o download era ignorado e o primeiro toque "não
+     fazia nada". Enquanto gera, o link fica sem href, com
+     aria-disabled e o texto "Gerando imagem..."; pronto, ganha
+     o href e volta o texto "Baixar imagem do cartão". Se nome,
+     foto ou mensagem mudarem, o endereço antigo é revogado, o
+     link volta ao estado gerando e outra imagem é gerada. */
+  var preparedImage = null;   // {key, url, isObjectUrl, filename}
+  var preparingKey = null;
+  var preparingPromise = null;
+  var prepareSeq = 0;
+  var prepareTimer = null;
+
+  // estado "gerando": sem href (não baixa nada velho), sem toque
+  function setDownloadGenerating(){
+    downloadBtn.removeAttribute("href");
+    downloadBtn.setAttribute("aria-disabled", "true");
+    downloadBtn.innerHTML =
+      '<span class="spinner" aria-hidden="true"></span>Gerando imagem...';
+  }
+  // estado "pronto": href no PNG já gerado + nome do arquivo;
+  // o toque baixa nativamente, sem passar por JavaScript
+  function setDownloadReady(prepared){
+    downloadBtn.href = prepared.url;
+    downloadBtn.setAttribute("download", prepared.filename);
+    downloadBtn.removeAttribute("aria-disabled");
+    downloadBtn.innerHTML = downloadBtnHTML;
+  }
+  // pré-geração falhou: sem href, mas tocável — o toque tenta
+  // gerar na hora (fallback) em vez de deixar a pessoa sem saída
+  function setDownloadRetry(){
+    downloadBtn.removeAttribute("href");
+    downloadBtn.removeAttribute("aria-disabled");
+    downloadBtn.innerHTML = downloadBtnHTML;
+  }
+  function revokePrepared(){
+    if(preparedImage && preparedImage.isObjectUrl){
+      try{ URL.revokeObjectURL(preparedImage.url); }catch(e){}
+    }
+    preparedImage = null;
+  }
+  function invalidatePreparedImage(){
+    prepareSeq++; // resultado de geração antiga é ignorado
+    preparingKey = null;
+    preparingPromise = null;
+    if(prepareTimer){ clearTimeout(prepareTimer); prepareTimer = null; }
+    revokePrepared();
+    downloadBtn.removeAttribute("href");
+    downloadBtn.setAttribute("aria-disabled", "true");
+    downloadBtn.innerHTML = downloadBtnHTML;
+  }
+  // agenda sem duplicar: várias mudanças seguidas (foto + mensagem
+  // ao gerar o cartão) viram uma geração só, com o retrato final.
+  // Se já havia imagem pronta e o cartão mudou, o endereço antigo
+  // é revogado na hora e o link volta ao estado gerando — nunca
+  // dá pra baixar a imagem do cartão anterior.
+  function scheduleCardImage(){
+    if(preparedImage &&
+       preparedImage.key !== snapshotKey(cardSnapshot())){
+      revokePrepared();
+      setDownloadGenerating();
+    }
+    if(prepareTimer) return;
+    prepareTimer = setTimeout(function(){
+      prepareTimer = null;
+      prepareCardImage();
+    }, 0);
+  }
+
+  function generateCardImageUrl(snap){
+    var fontsReady = (document.fonts && document.fonts.load)
+      ? Promise.race([
+          Promise.all([
+            document.fonts.load("130px 'Great Vibes'"),
+            document.fonts.load("500 47px 'Cormorant Garamond'"),
+            document.fonts.load("600 148px 'Cormorant Garamond'")
+          ]).catch(function(){}),
+          delay(2500) // fonte lenta não segura a imagem pra sempre
+        ])
+      : Promise.resolve();
+    return Promise.all([
+      fontsReady,
+      loadImage(snap.photoSrc, /^https?:/i.test(snap.photoSrc || ""))
+    ]).then(function(results){
+      var canvas = drawCardImage(results[1], snap);
+      return new Promise(function(resolve){
+        function fallback(){
+          try{ resolve({ url:canvas.toDataURL("image/png"),
+                         isObjectUrl:false }); }
+          catch(e){ resolve(null); }
+        }
+        if(canvas.toBlob){
+          try{
+            canvas.toBlob(function(blob){
+              if(blob){
+                try{
+                  resolve({ url:URL.createObjectURL(blob),
+                            isObjectUrl:true });
+                  return;
+                }catch(e){}
+              }
+              fallback();
+            }, "image/png");
+          }catch(e){ fallback(); }
+        } else fallback();
+      });
+    });
+  }
+
+  function prepareCardImage(){
+    var snap = cardSnapshot();
+    if(!snap.message) return Promise.resolve(null); // cartão ainda não montado
+    var key = snapshotKey(snap);
+    if(preparedImage && preparedImage.key === key){
+      setDownloadReady(preparedImage); // garante href/download no link
+      return Promise.resolve(preparedImage);
+    }
+    if(preparingKey === key && preparingPromise) return preparingPromise;
+    var seq = ++prepareSeq;
+    preparingKey = key;
+    // cartão mudou: revoga o endereço da imagem antiga e volta
+    // ao estado gerando antes de gerar a nova
+    revokePrepared();
+    setDownloadGenerating();
+    var promise = generateCardImageUrl(snap).then(function(result){
+      if(seq !== prepareSeq){
+        // outra geração assumiu: descarta este resultado
+        if(result && result.isObjectUrl){
+          try{ URL.revokeObjectURL(result.url); }catch(e){}
+        }
+        return null;
+      }
+      preparingKey = null;
+      preparingPromise = null;
+      if(result){
+        preparedImage = { key:key, url:result.url,
+                          isObjectUrl:result.isObjectUrl,
+                          filename:fileSlug(snap.name) };
+        // link pronto: href no PNG + download com o nome da
+        // pessoa/empresa; o toque baixa nativamente
+        setDownloadReady(preparedImage);
+        return preparedImage;
+      }
+      setDownloadRetry(); // falhou: o toque tenta gerar de novo
+      return null;
+    }).catch(function(){
+      // sem aviso de erro: o link volta ao normal (tocável) e o
+      // toque tenta gerar de novo; o cartão continua igual
+      if(seq === prepareSeq){
+        preparingKey = null;
+        preparingPromise = null;
+        setDownloadRetry();
+      }
+      return null;
+    });
+    preparingPromise = promise;
+    return promise;
+  }
+
+  downloadBtn.addEventListener("click", function(e){
+    // caminho principal: imagem já pré-gerada e href presente —
+    // não interfere em nada; o navegador baixa nativamente pelo
+    // atributo download, já no primeiro toque
+    if(downloadBtn.getAttribute("href")) return;
+    // fallback (pré-geração falhou ou ainda não rodou): gera agora
+    // e, assim que o link ficar pronto, dispara o download dele
+    e.preventDefault();
+    if(prepareTimer){ clearTimeout(prepareTimer); prepareTimer = null; }
+    prepareCardImage().then(function(prepared){
+      if(prepared && downloadBtn.getAttribute("href")){
+        downloadBtn.click(); // agora com href: download nativo
+      }
+    });
+  });
 
   /* ================= abriu pelo link: mostra o cartão recebido ================= */
   var received = readCardLink();
