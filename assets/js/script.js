@@ -5,6 +5,7 @@
       document.body.classList.add("viewer");
     }
   }catch(e){}
+
 (function(){
   "use strict";
   var reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -628,10 +629,16 @@
     document.getElementById("whatsBtn").href = buildWhatsHref();
   }
   // montado na hora do clique (e também ao desenhar o cartão):
-  // nunca fica href="#" nem link velho, e a mensagem vai sem emoji
+  // nunca fica href="#" nem link velho. Os emojis são só os
+  // clássicos (🎄 ✨ ❤️ 🎁), que todo celular conhece — nada de
+  // emoji novo/raro que vira losango. Eles entram só nesta
+  // mensagem do WhatsApp, não no cartão da tela, e o
+  // encodeURIComponent leva os emojis em UTF-8 no link do wa.me,
+  // que o WhatsApp decodifica de volta certinho.
   function buildWhatsHref(){
-    var shareText = state.messageText +
-      "\n\nveja o cartão que eu preparei para você\n" + cardLink() +
+    var shareText = state.messageText
+        .replace("Feliz Natal!", "Feliz Natal! 🎄✨") + " ❤️" +
+      "\n\nveja o cartão que eu preparei para você 🎁\n" + cardLink() +
       "\n\nQuer mandar um também? No mesmo link você cria o seu cartão, é rapidinho!";
     return "https://wa.me/?text=" + encodeURIComponent(shareText);
   }
