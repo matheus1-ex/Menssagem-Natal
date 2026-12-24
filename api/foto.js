@@ -5,10 +5,13 @@
 //   POST /api/foto   { "image": "data:image/jpeg;base64,..." }
 //   -> 200           { "url": "https://..." }
 //
-// Hospedagem anônima, sem conta e sem chave, com reserva:
-//   1. Catbox (https://catbox.moe/user/api.php), com timeout curto;
-//   2. se o Catbox falhar, tmpfiles.org, devolvendo a URL direta
-//      https://tmpfiles.org/dl/<id>/foto.jpg
+// Hospedagem anônima, sem conta e sem chave, nesta ordem:
+//   1. Pomf (https://pomf.lain.la/upload.php) — URL de imagem direta;
+//   2. Catbox (https://catbox.moe/user/api.php);
+//   3. tmpfiles.org, só como último recurso (expira em ~60 minutos):
+//      a URL /dl/<id>/foto.jpg devolve a página de download, não a imagem,
+//      então a URL direta real, /dl/<token>/<id>/foto.jpg, é extraída
+//      do HTML da página do arquivo.
 // Nada da imagem é registrado em log.
 
 const MAX_BYTES = Math.floor(1.5 * 1024 * 1024); // ~1,5 MB já decodificado
@@ -28,6 +31,36 @@ async function fetchComTimeout(url, opcoes) {
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function tentarPomf(buffer, mime, nomeArquivo) {
+  const form = new FormData();
+  form.append("files[]", new Blob([buffer], { type: mime }), nomeArquivo);
+
+  const resposta = await fetchComTimeout("https://pomf.lain.la/upload.php", {
+    method: "POST",
+    body: form,
+  });
+  if (!resposta.ok) throw new Error("pomf " + resposta.status);
+
+  const dados = await resposta.json();
+  const endereco =
+    dados &&
+    dados.success === true &&
+    Array.isArray(dados.files) &&
+    dados.files[0] &&
+    typeof dados.files[0].url === "string"
+      ? dados.files[0].url
+      : "";
+  const url = new URL(endereco); // lança se não vier URL no JSON
+  if (
+    url.protocol !== "https:" ||
+    (url.hostname !== "lain.la" && !url.hostname.endsWith(".lain.la")) ||
+    !/\.(?:jpe?g|png|webp)$/i.test(url.pathname)
+  ) {
+    throw new Error("pomf url inválida");
+  }
+  return url.href;
 }
 
 async function tentarCatbox(buffer, mime, nomeArquivo) {
@@ -62,18 +95,32 @@ async function tentarTmpfiles(buffer, mime, nomeArquivo) {
     dados && dados.data && typeof dados.data.url === "string"
       ? dados.data.url
       : "";
-  const url = new URL(endereco); // lança se não vier URL no JSON
+  const pagina = new URL(endereco); // lança se não vier URL no JSON
   if (
-    url.protocol !== "https:" ||
-    (url.hostname !== "tmpfiles.org" && !url.hostname.endsWith(".tmpfiles.org"))
+    pagina.protocol !== "https:" ||
+    (pagina.hostname !== "tmpfiles.org" &&
+      !pagina.hostname.endsWith(".tmpfiles.org"))
   ) {
     throw new Error("tmpfiles url inválida");
   }
-  // A página do arquivo é /<id>/foto.jpg; a imagem direta é /dl/<id>/foto.jpg
-  const caminho = url.pathname.startsWith("/dl/")
-    ? url.pathname
-    : "/dl" + url.pathname;
-  return "https://tmpfiles.org" + caminho;
+
+  // A página do arquivo é /<id>/foto.jpg e /dl/<id>/foto.jpg devolve essa
+  // mesma página em HTML. A imagem direta é /dl/<token>/<id>/foto.jpg e só
+  // aparece dentro do HTML da página — extrai de lá.
+  const id = pagina.pathname.split("/").filter(Boolean)[0] || "";
+  const htmlResposta = await fetchComTimeout(pagina.href, { method: "GET" });
+  if (!htmlResposta.ok) throw new Error("tmpfiles página " + htmlResposta.status);
+
+  const html = (await htmlResposta.text()).replace(/&amp;/g, "&");
+  const achado = html.match(
+    /(?:https:\/\/tmpfiles\.org)?(\/dl\/[A-Za-z0-9_-]+\/[A-Za-z0-9_-]+\/foto\.(?:jpe?g|png|webp))/i
+  );
+  if (!achado) throw new Error("tmpfiles sem url direta");
+  // Confere que a URL direta é deste arquivo, não de outro qualquer da página.
+  if (id && achado[1].split("/")[3] !== id) {
+    throw new Error("tmpfiles url direta de outro arquivo");
+  }
+  return "https://tmpfiles.org" + achado[1];
 }
 
 export default async function handler(req, res) {
@@ -111,19 +158,16 @@ export default async function handler(req, res) {
 
   const nomeArquivo = "foto." + EXTENSOES[mime];
 
-  try {
-    const url = await tentarCatbox(buffer, mime, nomeArquivo);
-    return res.status(200).json({ url });
-  } catch {
-    // Catbox fora do ar ou recusando: tenta o hospedeiro de reserva.
+  for (const hospedeiro of [tentarPomf, tentarCatbox, tentarTmpfiles]) {
+    try {
+      const url = await hospedeiro(buffer, mime, nomeArquivo);
+      return res.status(200).json({ url });
+    } catch {
+      // Hospedeiro fora do ar ou recusando: tenta o próximo da lista.
+    }
   }
 
-  try {
-    const url = await tentarTmpfiles(buffer, mime, nomeArquivo);
-    return res.status(200).json({ url });
-  } catch {
-    return res
-      .status(502)
-      .json({ error: "Não foi possível hospedar a foto agora." });
-  }
+  return res
+    .status(502)
+    .json({ error: "Não foi possível hospedar a foto agora." });
 }
